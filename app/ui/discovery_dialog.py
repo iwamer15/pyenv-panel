@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .. import tools_registry
+from .. import tools_registry, venv_manager
 from ..config import RuntimePaths
 from ..tool_discovery import DiscoveredTool, discover_tools, inspect_tool
 from ..tools_registry import ToolsRegistryError
@@ -34,6 +34,7 @@ class DiscoveryDialog(QDialog):
         self.target_python = target_python
         self.tools: list[DiscoveredTool] = []
         self.registered_ids: list[str] = []
+        self.env_jobs: list = []   # 専用環境の作成依頼 [(tool_id, venv_dir, entry, make_launcher, rebuild)]
         self._dep_combos: dict[int, QComboBox] = {}
 
         self.setWindowTitle("フォルダから一括登録")
@@ -82,6 +83,16 @@ class DiscoveryDialog(QDialog):
         self.table.setShowGrid(False)
         self.table.itemChanged.connect(lambda *_: self._update_register_button())
         root.addWidget(self.table, 1)
+
+        self.venv_check = QCheckBox(
+            "Pythonのツールは、ツールごとの専用の仮想環境（ツールのフォルダ直下の .venv）に導入する（推奨）")
+        self.venv_check.setChecked(True)
+        self.venv_check.setToolTip(
+            "ツール同士でライブラリのバージョンが競合しなくなります。\n"
+            "OneDrive・共有ドライブ・書き込みできない場所のツールは、このPCのローカルに作ります。\n"
+            "起動用ファイル（run_venv.bat）もツールのフォルダに作ります。")
+        self.venv_check.toggled.connect(lambda *_: self._fill() if self.tools else None)
+        root.addWidget(self.venv_check)
 
         opts = QHBoxLayout()
         self.copy_check = QCheckBox("Pythonの依存ファイルを共有フォルダにコピーして保存（OFF: 各ツールのフォルダのファイルを直接参照）")
@@ -176,13 +187,28 @@ class DiscoveryDialog(QDialog):
         lang = t.primary_language
         if lang == "Python":
             if t.dependency_file:
-                return "登録できます", "ready"
+                return "登録できます" + self._env_note(t), "ready"
             return "依存ライブラリの一覧がありません →「解析して作成…」で作れます", "need"
         if lang == "Node.js":
             if t.node_dep_file:
                 return "登録できます（npm install で導入）", "ready"
             return "package.json がないため登録できません", "other"
         return f"対象外（{lang} は依存ライブラリの導入に未対応。一覧表示のみ）", "other"
+
+    def _env_plan(self, t: DiscoveredTool) -> tuple[Path, str]:
+        """(専用環境を作る場所, 説明)。"""
+        inside = venv_manager.default_venv_dir(t.path)
+        if (inside / "pyvenv.cfg").exists():
+            return inside, "既存の .venv を使用"
+        warnings = venv_manager.check_location(t.path)
+        if warnings:
+            return venv_manager.local_venv_dir(t.path.name), f"{warnings[0].split('（')[0]}のため、専用環境はこのPCのローカルに作成"
+        return inside, "専用環境: フォルダ直下に .venv を作成"
+
+    def _env_note(self, t: DiscoveredTool) -> str:
+        if not self.venv_check.isChecked():
+            return ""
+        return f"（{self._env_plan(t)[1]}）"
 
     def _set_dep_cell(self, r: int, t: DiscoveredTool):
         if t.primary_language == "Python" and len(t.python_dep_files) > 1:
@@ -268,6 +294,12 @@ class DiscoveryDialog(QDialog):
                     language=language, tool_dir=str(t.path),
                 )
                 self.registered_ids.append(entry.id)
+                if language == "python" and self.venv_check.isChecked():
+                    venv_dir, _ = self._env_plan(t)
+                    if venv_dir.parent == venv_manager.local_env_root():
+                        venv_dir = venv_manager.local_venv_dir(entry.id)   # ID確定後の名前にそろえる
+                    entry_file = next(iter(venv_manager.entry_candidates(t.path)), "")
+                    self.env_jobs.append((entry.id, str(venv_dir), entry_file, True, False))
             except ToolsRegistryError as e:
                 errors.append(f"{name}: {e}")
         if errors:

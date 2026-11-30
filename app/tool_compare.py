@@ -166,9 +166,25 @@ class InstallTarget:
     spec: str
     ecosystem: str = "pip"
     cwd: str = ""
+    python: str = ""   # 専用環境の python（空なら共用の対象Python）
 
     def label(self) -> str:
-        return f"[npm] {self.spec}（{Path(self.cwd).name}）" if self.ecosystem == "npm" else self.spec
+        if self.ecosystem == "npm":
+            return f"[npm] {self.spec}（{Path(self.cwd).name}）"
+        if self.python:
+            return f"[専用環境] {self.spec}（{env_owner_name(self.python)}）"
+        return self.spec
+
+
+def env_owner_name(python: str) -> str:
+    """.../<ツール>/.venv/Scripts/python.exe → <ツール>（ローカルの場合は envs/<ID>）。"""
+    parts = Path(python).parts
+    for i, part in enumerate(parts):
+        if part in (".venv", "venv") and i > 0:
+            return parts[i - 1]
+        if part == "envs" and i + 1 < len(parts):
+            return parts[i + 1]
+    return Path(python).parent.parent.name
 
 
 @dataclass
@@ -179,10 +195,11 @@ class RowEval:
     install_spec: str | None   # 導入コマンドに渡す文字列（needed でない場合は None）
     ecosystem: str = "pip"
     cwd: str = ""
+    python: str = ""
 
     @property
     def target(self) -> InstallTarget | None:
-        return InstallTarget(self.install_spec, self.ecosystem, self.cwd) if self.install_spec else None
+        return InstallTarget(self.install_spec, self.ecosystem, self.cwd, self.python) if self.install_spec else None
 
 
 @dataclass
@@ -195,10 +212,17 @@ class LibraryRow:
     conflicts: list[str] = field(default_factory=list)
     ecosystem: str = "pip"
 
+    @property
+    def scoped_tool(self) -> str | None:
+        """ツール単位の環境（npm・専用環境）の行なら、そのツールID。共用環境の行は None。"""
+        if self.key.startswith(("npm:", "venv:")):
+            return self.key.split(":", 2)[1]
+        return None
+
     def evaluate(self, tool_id: str | None) -> RowEval:
         """tool_id=None は全ツール合算（すべてのバージョン指定を同時に満たす必要がある）。"""
-        if tool_id is None and self.ecosystem == "npm":
-            # npm はツールのフォルダごとに導入されるため、行は常に1ツール分
+        if tool_id is None and self.scoped_tool:
+            # npm・専用環境はツールごとに導入されるため、行は常に1ツール分
             only = next(iter(self.reqs), None)
             return self.evaluate(only) if only else RowEval(False, "", LibStatus.NOT_APPLICABLE, None)
         if tool_id is None:
@@ -221,7 +245,7 @@ class LibraryRow:
             return RowEval(False, "", LibStatus.NOT_REQUIRED, None)
         return RowEval(True, req.raw_spec if req.ecosystem == "npm" else req.specifier,
                        compare_version(self.installed_version, req.specifier), req.install_spec(),
-                       req.ecosystem, req.cwd)
+                       req.ecosystem, req.cwd, req.python)
 
 
 @dataclass
@@ -278,7 +302,7 @@ def build_library_table(
                 prev.extras = sorted(set(prev.extras) | set(req.extras))
             else:
                 target[tool_id] = ToolRequirement(req.name, req.key, req.specifier, list(req.extras), req.marker,
-                                                  req.source, req.ecosystem, req.raw_spec, req.cwd)
+                                                  req.source, req.ecosystem, req.raw_spec, req.cwd, req.python)
 
     for row in rows.values():
         row.conflicts = detect_conflicts(row.reqs, tool_names)

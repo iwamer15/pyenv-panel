@@ -44,6 +44,9 @@ class ToolEntry:
     description: str = ""
     language: str = "python"   # "python" / "node"
     tool_dir: str = ""         # ツール本体のフォルダ（フォルダ一括登録・ソース解析で使う）
+    env_mode: str = "shared"   # "shared": 共用の対象Pythonに導入 / "venv": ツール専用の仮想環境に導入（Pythonのみ）
+    venv_dir: str = ""         # 専用環境の場所。空なら <tool_dir>/.venv
+    entry: str = ""            # 起動するファイル（tool_dir からの相対パス）
 
 
 @dataclass
@@ -79,6 +82,9 @@ def load_registry(paths: RuntimePaths) -> ToolsRegistry:
                 description=str(t.get("description", "")),
                 language=str(t.get("language", "python")),
                 tool_dir=str(t.get("tool_dir", "")),
+                env_mode=str(t.get("env_mode", "shared")),
+                venv_dir=str(t.get("venv_dir", "")),
+                entry=str(t.get("entry", "")),
             )
             for t in raw.get("tools", [])
         ]
@@ -170,3 +176,27 @@ def save_scan_root(paths: RuntimePaths, scan_root: str) -> None:
     registry = load_registry(paths)
     registry.scan_root = scan_root
     save_registry(paths, registry)
+
+
+def update_tool(paths: RuntimePaths, tool_id: str, **fields) -> ToolEntry:
+    """登録内容の一部（env_mode / venv_dir / entry 等）を書き換える。"""
+    registry = load_registry(paths)
+    tool = registry.find(tool_id)
+    if tool is None:
+        raise ToolsRegistryError(f"未登録のツールです: {tool_id}")
+    for key, value in fields.items():
+        if not hasattr(tool, key):
+            raise ToolsRegistryError(f"不明な項目です: {key}")
+        setattr(tool, key, value)
+    save_registry(paths, registry)
+    return tool
+
+
+def tool_folder(paths: RuntimePaths, tool: ToolEntry) -> Path:
+    return Path(tool.tool_dir) if tool.tool_dir else resolve_requirements_path(paths, tool).parent
+
+
+def tool_venv_dir(paths: RuntimePaths, tool: ToolEntry) -> Path:
+    from .venv_manager import default_venv_dir
+
+    return Path(tool.venv_dir) if tool.venv_dir else default_venv_dir(tool_folder(paths, tool))

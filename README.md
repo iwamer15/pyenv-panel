@@ -93,6 +93,7 @@ CIでは `v*.*.*` 形式のタグを作成すると、次の2つを配布物と�
 - [x] 共有サーバのアクセス権設定（config/python/wheelsは読取専用、statusは自ホスト名のみ書込可）用のスクリプトを用意
       （[実装済み](#共有サーバのアクセス権設定)。実際のAD/グループ名を渡してWindows実機・実サーバで実行するのはIT側の作業）
 - [x] フォルダから一括登録・ソース解析による requirements.txt 作成（[実装済み](#フォルダから一括登録)）
+- [x] ツール専用の仮想環境（[実装済み](#ツール専用の仮想環境)）
 - [ ] 実際の組織標準ライブラリ（requests / numpy / pandas 等）用に `sample_runtime/config/manifest.json`
   と `sample_runtime/wheels/` を差し替え、UNC共有サーバの実パスに合わせて `DEFAULT_RUNTIME_ROOT` を更新
 - [ ] `runtime/python/<version>/` に組織標準のPythonインストーラ（python.org公式インストーラ）を配置し、
@@ -277,6 +278,40 @@ python -m app.main analyze C:\Tools\my_tool --mermaid # import 解析結果（re
 python -m app.main analyze C:\Tools\my_tool --write   # ツールのフォルダに requirements.txt を保存（既存は上書きしない）
 ```
 
+### ツール専用の仮想環境
+
+Python のツールは、共用の対象Pythonではなく「ツールごとの専用の仮想環境」に導入できる
+（[app/venv_manager.py](app/venv_manager.py)・[app/ui/env_dialog.py](app/ui/env_dialog.py)）。
+ツール同士でライブラリのバージョンが競合しなくなる（例: A は `six==1.16.0`、B は `six>=1.17` でも両方動く）。
+
+- **作成場所**: 既定はツールのフォルダ直下の `.venv`。次の場所では警告を出し、このPCのローカル
+  （`%LOCALAPPDATA%\PyEnvPanel\envs\<ツールID>`）に作るのを既定にする
+  - OneDrive の同期対象（大量のファイルが同期され、重くなったり壊れたりする）
+  - 共有ドライブ・UNCパス（遅い。別のPCから同じ `.venv` を使うと壊れる）
+  - 書き込み権限が無いフォルダ
+- **作り方**: 標準の `venv`（対象Pythonをベースに作成。追加のソフトやインターネット接続は不要）。
+  `.venv` の中に `*` だけを書いた `.gitignore` を置くので、git 管理のツールでもコミット対象に出ない（ツール側の .gitignore は変更しない）
+- **起動**: 起動するファイル（`main.py` 等。候補から選べる）を設定すると、
+  - ツールのフォルダに `run_venv.bat` を作る（ダブルクリックで専用環境のPythonから起動。
+    PyEnvPanel が作ったもの以外の同名ファイルは上書きしない）
+  - 画面の「▶ 実行」ボタンでも起動できる（新しいコンソールを開くので出力を確認できる）
+- **比較・導入**: 専用環境のツールは、一覧の行が「（専用環境）」としてツールごとに分かれ、その環境の実態と比べる。
+  導入・更新はその環境の python に対して行う
+- フォルダを移動した等で環境が壊れた場合は「壊れています」と表示し、「作り直す」で再作成できる
+
+設定方法:
+
+- フォルダから一括登録: 「Pythonのツールは、ツールごとの専用の仮想環境に導入する」をON（既定ON）にして登録すると、
+  登録 → 各ツールの `.venv` 作成 → 必要なライブラリの導入 → 起動用ファイル作成までまとめて行う。既存の `.venv` があればそれを使う
+- 登録済みのツール: 「ツールの操作 ▾ → 環境の設定（専用の仮想環境）…」。共用の環境に戻すこともできる（作成済みの環境は削除しない）
+
+```powershell
+python -m app.main venv --tool my_tool --install            # ツールのフォルダ直下に .venv を作って導入
+python -m app.main venv --tool my_tool --local --install    # このPCのローカルに作る
+python -m app.main venv --tool my_tool --rebuild            # 作り直す
+python -m app.main run --tool my_tool                       # 専用環境で起動
+```
+
 ## ディレクトリ構成
 
 ```
@@ -296,6 +331,7 @@ prototype/
 │  ├─ tool_compare.py        要件とインストール済バージョンの比較（古い/新しい/一致）・競合検出
 │  ├─ tool_discovery.py      フォルダ配下のツール検出（言語判定・依存ファイル探索）
 │  ├─ py_analyzer.py         import 解析・requirements.txt 作成・フローチャート用データ
+│  ├─ venv_manager.py        ツール専用の仮想環境（作成場所のチェック・作成・起動用ファイル・起動）
 │  ├─ ui/
 │  │  ├─ main_window.py      サイドバーでの画面切替・環境バー（対象Python／共有フォルダの変更）
 │  │  ├─ terminal_view.py    端末モード画面
@@ -304,6 +340,7 @@ prototype/
 │  │  ├─ discovery_dialog.py フォルダから一括登録ダイアログ
 │  │  ├─ analysis_dialog.py  ソース解析ダイアログ（フローチャート・requirements.txt プレビュー）
 │  │  ├─ flowchart.py        フローチャート描画（QGraphicsView）
+│  │  ├─ env_dialog.py       専用の仮想環境の設定ダイアログ
 │  │  ├─ admin_view.py       管理者モード画面
 │  │  └─ manifest_editor.py  マニフェスト編集ダイアログ（管理者モードから起動）
 │  └─ main.py                エントリポイント（GUI／`check`サブコマンドでヘッドレス実行を振り分け）

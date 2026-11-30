@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import service, tools_registry
+from .. import service, tools_registry, venv_manager
 from ..config import RuntimePaths
 from ..scanner import ScanError
 from ..tool_compare import ACTION_STATUSES, InstallTarget, LibraryRow, LibStatus, RowEval
@@ -88,6 +88,33 @@ class ToolInstallWorker(QThread):
             self.finished_ok.emit(results)
         except Exception as e:  # noqa: BLE001 - UIに伝える
             self.failed.emit(str(e))
+
+
+class EnvWorker(QThread):
+    """専用環境の作成（複数ツール分を順番に）。jobs: [(tool_id, venv_dir, entry, make_launcher, rebuild)]"""
+    progress = Signal(str)
+    finished_ok = Signal(list)   # [(tool_id, 成功, メッセージ一覧)]
+
+    def __init__(self, paths: RuntimePaths, base_python: str, jobs: list):
+        super().__init__()
+        self._paths, self._base, self._jobs = paths, base_python, jobs
+
+    def run(self):
+        out = []
+        for tool_id, venv_dir, entry, make_launcher, rebuild in self._jobs:
+            try:
+                ok, msgs = service.setup_tool_env(self._paths, tool_id, self._base, Path(venv_dir), entry=entry,
+                                                  make_launcher=make_launcher, rebuild=rebuild,
+                                                  progress_cb=self.progress.emit)
+            except Exception as e:  # noqa: BLE001 - UIに伝える
+                ok, msgs = False, [str(e)]
+            out.append((tool_id, ok, msgs))
+        self.finished_ok.emit(out)
+
+
+def target_usable(t: InstallTarget | None) -> bool:
+    """専用環境が未作成のツールへの導入は行わない。"""
+    return bool(t) and (not t.python or Path(t.python).exists())
 
 
 class RegisterToolDialog(QDialog):
@@ -272,14 +299,21 @@ class ToolsView(QWidget):
         # 見出し: ツール名 + 説明 + ⋯メニュー
         head = QHBoxLayout()
         title_box = QVBoxLayout()
-        title_box.setSpacing(0)
+        title_box.setSpacing(2)
         self.title_label = QLabel("-")
         self.title_label.setObjectName("h1")
         self.subtitle_label = QLabel("")
         self.subtitle_label.setObjectName("muted")
+        self.env_label = QLabel("")
+        self.env_label.setTextFormat(Qt.RichText)
         title_box.addWidget(self.title_label)
         title_box.addWidget(self.subtitle_label)
+        title_box.addWidget(self.env_label)
         head.addLayout(title_box, 1)
+        self.run_btn = QPushButton("▶ 実行")
+        self.run_btn.setToolTip("このツールを専用環境のPythonで起動します")
+        self.run_btn.clicked.connect(self.run_current_tool)
+        head.addWidget(self.run_btn, 0, Qt.AlignTop)
         self.more_btn = QToolButton()
         self.more_btn.setText("ツールの操作 ▾")
         self.more_btn.setStyleSheet(
@@ -288,6 +322,7 @@ class ToolsView(QWidget):
         )
         self.more_btn.setPopupMode(QToolButton.InstantPopup)
         more_menu = QMenu(self.more_btn)
+        self.env_action = more_menu.addAction("環境の設定（専用の仮想環境）…", self.configure_env)
         self.analyze_action = more_menu.addAction("ソースを解析（フローチャート・記載漏れの確認）…", self.analyze_current_tool)
         more_menu.addSeparator()
         more_menu.addAction("依存ファイルを開く", self.open_requirements)
@@ -311,6 +346,10 @@ class ToolsView(QWidget):
         self.install_all_btn.setObjectName("primary")
         self.install_all_btn.clicked.connect(self.install_all_actions)
         banner_layout.addWidget(self.install_all_btn)
+        self.env_btn = QPushButton("専用環境を作成")
+        self.env_btn.setObjectName("primary")
+        self.env_btn.clicked.connect(self.configure_env)
+        banner_layout.addWidget(self.env_btn)
         layout.addWidget(self.banner)
 
         self.warning_label = QLabel("")
@@ -460,6 +499,10 @@ class ToolsView(QWidget):
         tool = self.result.registry.find(tool_id) if tool_id else None
         if tool and tool.language == "node":
             badges.append(theme.pill("Node.js", theme.MUTED_COLORS))
+        env = self.result.tool_envs.get(tool_id) if tool_id else None
+        if env is not None and env.mode == "venv":
+            badges.append(theme.pill("専用環境" if env.status == "ok" else "専用環境 未作成",
+                                     theme.INFO_COLORS if env.status == "ok" else theme.WARN_COLORS))
         if counts.get(LibStatus.MISSING):
             badges.append(theme.pill(f"未インストール {counts[LibStatus.MISSING]}", theme.ERROR_COLORS))
         if counts.get(LibStatus.OLDER):
@@ -470,7 +513,7 @@ class ToolsView(QWidget):
             badges.append(theme.pill(f"要確認 {counts[LibStatus.UNKNOWN]}", theme.CAUTION_COLORS))
         if counts.get(LibStatus.CONFLICT):
             badges.append(theme.pill(f"競合 {counts[LibStatus.CONFLICT]}", theme.CAUTION_COLORS))
-        if all(b.text() == "Node.js" for b in badges):
+        if all(b.text() in ("Node.js", "専用環境") for b in badges):
             badges.append(theme.pill("✔ 使えます", theme.OK_COLORS))
         return badges
 
@@ -521,20 +564,56 @@ class ToolsView(QWidget):
             (tool.description or tool.tool_dir or tool.requirements) if tool else "全ツールの要件を同時に満たせるかを確認します"
         )
         self.more_btn.setVisible(tool is not None)
-        self.analyze_action.setVisible(bool(tool) and tool.language == "python")
+        is_py = bool(tool) and tool.language == "python"
+        self.analyze_action.setVisible(is_py)
+        self.env_action.setVisible(is_py)
+        env = self.result.tool_envs.get(tool_id) if tool else None
+        self.env_label.setText(self._env_text(tool, env) if tool else "")
+        self.run_btn.setVisible(bool(tool) and bool(env) and env.mode == "venv" and env.status == "ok" and bool(tool.entry))
+        if tool and tool.entry:
+            self.run_btn.setToolTip(f"{tool.entry} を専用環境のPythonで起動します")
         is_all = tool_id is None
         self.filter_buttons[FILTER_NEEDED].setText("いずれかのツールで必要" if is_all else "このツールで必要")
         self._refresh_banner(tool_id)
         self._refresh_warnings(tool_id)
         self._refresh_table()
 
+    def _env_text(self, tool, env) -> str:
+        if tool.language != "python":
+            return "<span style='color:#64748b'>環境: ツールのフォルダの node_modules（npm）</span>"
+        if env is None or env.mode == "shared":
+            return "<span style='color:#64748b'>環境: 共用（対象Python）</span>"
+        folder = self._tool_folder(tool)
+        inside = env.venv_dir is not None and env.venv_dir.parent.resolve() == folder.resolve()
+        where = "ツールのフォルダ直下の .venv" if inside else f"このPCのローカル（{theme.elide_middle(str(env.venv_dir), 50)}）"
+        self.env_label.setToolTip(str(env.venv_dir))
+        if env.status == "ok":
+            return f"<span style='color:#1e40af'>環境: 専用の仮想環境（Python {env.python_version}）</span> <span style='color:#64748b'>— {where}</span>"
+        label = "未作成" if env.status == "none" else "壊れています（フォルダを移動した等）"
+        return f"<span style='color:#9a3412'>環境: 専用の仮想環境 — {label}</span> <span style='color:#64748b'>— {where}</span>"
+
     def _refresh_banner(self, tool_id: str | None):
         table = self.result.table
         name = table.tool_names.get(tool_id, "") if tool_id else "すべてのツール"
         counts = table.summary(tool_id)
-        actions = table.action_specs(tool_id)
+        actions = [(r, ev) for r, ev in table.action_specs(tool_id) if target_usable(ev.target)]
         conflicts = counts.get(LibStatus.CONFLICT, 0)
         total = sum(counts.values())
+        env = self.result.tool_envs.get(tool_id) if tool_id else None
+        self.env_btn.setVisible(False)
+
+        if env is not None and env.mode == "venv" and env.status != "ok":
+            broken = env.status == "broken"
+            colors, icon = theme.INFO_COLORS, "⚙"
+            text = (f"<b>{name} の専用環境が{'壊れています' if broken else 'まだ作られていません'}</b><br>"
+                    f"{'作り直す' if broken else '作成する'}と、このツールに必要なライブラリをその環境に導入できます")
+            bg, fg = colors
+            self.banner.setStyleSheet(f"QFrame#banner {{ background:{bg}; }} QLabel {{ color:{fg}; background:transparent; }}")
+            self.banner_label.setText(f"<span style='font-size:20px'>{icon}</span>&nbsp;&nbsp;{text}")
+            self.install_all_btn.setVisible(False)
+            self.env_btn.setText("専用環境を作り直す" if broken else "専用環境を作成")
+            self.env_btn.setVisible(True)
+            return
 
         if tool_id in table.tool_errors:
             colors, icon, text = theme.ERROR_COLORS, "✖", f"requirements.txt を読み込めません。<br>{table.tool_errors[tool_id]}"
@@ -603,6 +682,8 @@ class ToolsView(QWidget):
         for r, (row, ev) in enumerate(rows):
             bg, fg, status_label = STATUS_STYLE[ev.status]
             users = [table.tool_names[t] for t in row.reqs] + [f"{table.tool_names[t]}(対象外)" for t in row.excluded]
+            if row.key.startswith("venv:"):
+                users = [f"{u}（専用環境）" for u in users]
             values = {
                 COL_STAR: "★" if ev.needed else "",
                 COL_NAME: row.name,
@@ -636,7 +717,7 @@ class ToolsView(QWidget):
             self._set_action_widget(r, row, ev)
 
     def _set_action_widget(self, r: int, row: LibraryRow, ev: RowEval):
-        action = row_action(ev)
+        action = row_action(ev) if (ev.target is None or target_usable(ev.target)) else None
         holder = QWidget()
         holder.setStyleSheet("background:transparent;")
         lay = QHBoxLayout(holder)
@@ -757,7 +838,10 @@ class ToolsView(QWidget):
             self._append_log("登録したツールは、すべて要件を満たしています。")
 
     def _start_install(self, targets: list[InstallTarget], upgrade: bool, confirm: bool = True):
-        targets = [t for t in targets if t]
+        unusable = [t.label() for t in targets if t and not target_usable(t)]
+        if unusable:
+            self._append_log(f"[スキップ] 専用環境が未作成のため導入できません: {', '.join(unusable)}")
+        targets = [t for t in targets if target_usable(t)]
         if not targets:
             QMessageBox.information(self, "対象なし", "導入・更新が必要なライブラリはありません。")
             return
@@ -821,7 +905,7 @@ class ToolsView(QWidget):
 
     def _set_busy(self, busy: bool, total: int = 0):
         for w in (self.rescan_btn, self.install_all_btn, self.add_tool_btn, self.discover_btn, self.more_btn,
-                  self.tool_list, self.table):
+                  self.env_btn, self.run_btn, self.tool_list, self.table):
             w.setEnabled(not busy)
         self.progress.setVisible(busy)
         if busy:
@@ -897,7 +981,10 @@ class ToolsView(QWidget):
         self._append_log(f"フォルダから {len(dlg.registered_ids)} 件のツールを登録しました")
         self._selected = dlg.registered_ids[0] if len(dlg.registered_ids) == 1 else ALL_TOOLS
         self.rescan()
-        if dlg.install_after:
+        if dlg.env_jobs:
+            # 専用環境を作ってから導入する（共用環境のツールも同じ流れの最後にまとめて導入）
+            self.start_env_jobs(dlg.env_jobs, install_ids=dlg.registered_ids if dlg.install_after else [])
+        elif dlg.install_after:
             self.install_for_tools(dlg.registered_ids)
 
     def analyze_current_tool(self):
@@ -924,3 +1011,68 @@ class ToolsView(QWidget):
         except RequirementsFileError:
             declared = set()
         AnalysisDialog(folder, self._target_python_getter(), tool_name=tool.name, declared=declared, parent=self).exec()
+
+
+    # ------------------------------------------------------------------ 専用の仮想環境
+    def configure_env(self):
+        from .env_dialog import EnvSetupDialog
+
+        tool_id = self._current_tool_id()
+        tool = self.result.registry.find(tool_id) if (self.result and tool_id) else None
+        if tool is None or tool.language != "python":
+            return
+        dlg = EnvSetupDialog(self.paths, tool, self._target_python_getter(), parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if not dlg.use_venv:
+            if tool.env_mode != "shared":
+                tools_registry.update_tool(self.paths, tool.id, env_mode="shared")
+                self._append_log(f"{tool.name}: 共用の環境に戻しました（作成済みの専用環境は削除していません）")
+                self.rescan()
+            return
+        self.start_env_jobs([(tool.id, str(dlg.venv_dir), dlg.entry, dlg.make_launcher, dlg.rebuild)],
+                            install_ids=[tool.id] if dlg.install_after else [])
+
+    def start_env_jobs(self, jobs: list, install_ids: list[str]):
+        self._pending_install_ids = install_ids
+        self._set_busy(True, len(jobs))
+        self._append_log(f"専用環境の作成を開始します（{len(jobs)}件）…")
+        self._env_worker = EnvWorker(self.paths, self._target_python_getter(), jobs)
+        self._env_worker.progress.connect(self._on_progress)
+        self._env_worker.finished_ok.connect(self._on_env_finished)
+        self._env_worker.start()
+
+    def _on_env_finished(self, results):
+        failed = []
+        for tool_id, ok, msgs in results:
+            for m in msgs:
+                self._append_log(f"  {'[OK]' if ok else '[NG]'} {tool_id}: {m}")
+            if not ok:
+                failed.append(tool_id)
+        self._set_busy(False)
+        self.rescan()
+        if failed:
+            self._set_log_visible(True)
+            QMessageBox.warning(self, "専用環境を作成できませんでした", f"{', '.join(failed)} の作成に失敗しました（詳細は下のログ）。")
+        ids = [t for t in getattr(self, "_pending_install_ids", []) if t not in failed]
+        self._pending_install_ids = []
+        if ids:
+            self.install_for_tools(ids)
+
+    def run_current_tool(self):
+        tool_id = self._current_tool_id()
+        tool = self.result.registry.find(tool_id) if (self.result and tool_id) else None
+        env = self.result.tool_envs.get(tool_id) if tool else None
+        if tool is None or env is None or not env.ready or not tool.entry:
+            return
+        if self.result.table.action_specs(tool_id) and QMessageBox.question(
+            self, "確認", "まだ導入していないライブラリがあります。このまま起動しますか？",
+        ) != QMessageBox.Yes:
+            return
+        try:
+            proc = venv_manager.run_tool(self._tool_folder(tool), env.python, tool.entry)
+        except OSError as e:
+            QMessageBox.warning(self, "起動できませんでした", str(e))
+            return
+        self._append_log(f"{tool.name} を起動しました（PID {proc.pid}）: {tool.entry}")
+        self.progress_label.setText(f"▶ {tool.name} を起動しました")

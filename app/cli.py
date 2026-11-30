@@ -237,6 +237,47 @@ def run_analyze(folder: str, write: bool, mermaid: bool) -> int:
     return 0
 
 
+def run_venv(tool_id: str, local: bool, entry: str, rebuild: bool, install: bool, online: bool | None) -> int:
+    """ツール専用の仮想環境を作る（既定はツールのフォルダ直下の .venv）。"""
+    from . import tools_registry, venv_manager
+
+    paths = resolve_runtime_root()
+    registry = tools_registry.load_registry(paths)
+    tool = registry.find(tool_id)
+    if tool is None or tool.language != "python":
+        print(f"[ERROR] 未登録、または Python 以外のツールです: {tool_id}", file=sys.stderr)
+        return 2
+    folder = tools_registry.tool_folder(paths, tool)
+    venv_dir = venv_manager.local_venv_dir(tool.id) if local else venv_manager.default_venv_dir(folder)
+    for w in ([] if local else venv_manager.check_location(folder)):
+        print(f"[WARN] {w}（--local でこのPCのローカルに作れます）")
+    entry = entry or tool.entry or next(iter(venv_manager.entry_candidates(folder)), "")
+    ok, messages = service.setup_tool_env(paths, tool.id, resolve_target_python(), venv_dir, entry=entry,
+                                          rebuild=rebuild, progress_cb=print)
+    for m in messages:
+        print(m)
+    if not ok:
+        return 1
+    return run_tools(tool_id=tool.id, install=install, online=online)
+
+
+def run_launch(tool_id: str) -> int:
+    from . import tools_registry, venv_manager
+
+    paths = resolve_runtime_root()
+    tool = tools_registry.load_registry(paths).find(tool_id)
+    if tool is None:
+        print(f"[ERROR] 未登録のツールです: {tool_id}", file=sys.stderr)
+        return 2
+    env = service.tool_env_info(paths, tool, resolve_target_python())
+    if not env.ready or not tool.entry:
+        print("[ERROR] 専用環境が未作成か、起動するファイルが未設定です（venv コマンドで設定してください）", file=sys.stderr)
+        return 1
+    proc = venv_manager.run_tool(tools_registry.tool_folder(paths, tool), env.python, tool.entry)
+    print(f"起動しました（PID {proc.pid}）: {env.python} {tool.entry}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="app.cli",
@@ -269,6 +310,19 @@ def build_parser() -> argparse.ArgumentParser:
     an_p.add_argument("folder")
     an_p.add_argument("--write", action="store_true", help="ツールのフォルダに requirements.txt として保存する（既存ファイルは上書きしない）")
     an_p.add_argument("--mermaid", action="store_true", help="処理の流れ・モジュール構成をMermaid形式で出力する")
+
+    venv_p = sub.add_parser("venv", help="ツール専用の仮想環境を作る（既定: ツールのフォルダ直下の .venv）")
+    venv_p.add_argument("--tool", required=True, help="ツールID")
+    venv_p.add_argument("--local", action="store_true", help="ツールのフォルダではなく、このPCのローカルに作る")
+    venv_p.add_argument("--entry", default="", help="起動するファイル（ツールのフォルダからの相対パス）")
+    venv_p.add_argument("--rebuild", action="store_true", help="既存の環境を削除して作り直す")
+    venv_p.add_argument("--install", action="store_true", help="作成後、必要なライブラリを導入する")
+    venv_online = venv_p.add_mutually_exclusive_group()
+    venv_online.add_argument("--online", dest="online", action="store_true", default=None)
+    venv_online.add_argument("--offline", dest="online", action="store_false")
+
+    run_p = sub.add_parser("run", help="ツールを専用環境で起動する")
+    run_p.add_argument("--tool", required=True)
     return parser
 
 
@@ -284,6 +338,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_discover(args.folder)
     if args.command == "analyze":
         return run_analyze(args.folder, write=args.write, mermaid=args.mermaid)
+    if args.command == "venv":
+        return run_venv(args.tool, args.local, args.entry, args.rebuild, args.install, args.online)
+    if args.command == "run":
+        return run_launch(args.tool)
 
     parser.print_help()
     return 1

@@ -42,6 +42,7 @@ class ToolRequirement:
     ecosystem: str = "pip"   # "pip" または "npm"
     raw_spec: str = ""       # npm の元のバージョン指定（例: "^1.2.3"）。specifier はPEP 440に変換した近似値
     cwd: str = ""            # npm の導入先（package.json のあるフォルダ）
+    python: str = ""         # 専用環境のツールの場合、導入先の python（空なら共用の対象Python）
 
     def install_spec(self, specifier: str | None = None) -> str:
         """インストールコマンドに渡す文字列（マーカーは付けない。対象外の行は呼び出し側で除外済みの前提）。"""
