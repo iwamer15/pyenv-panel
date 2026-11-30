@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from .. import service, tools_registry
 from ..config import RuntimePaths
 from ..scanner import ScanError
-from ..tool_compare import ACTION_STATUSES, LibraryRow, LibStatus, RowEval
+from ..tool_compare import ACTION_STATUSES, InstallTarget, LibraryRow, LibStatus, RowEval
 from ..tools_registry import ToolsRegistryError
 from . import theme
 
@@ -73,15 +73,16 @@ class ToolInstallWorker(QThread):
     finished_ok = Signal(list)
     failed = Signal(str)
 
-    def __init__(self, paths: RuntimePaths, target_python: str, specs: list[str], allow_online: bool, upgrade: bool):
+    def __init__(self, paths: RuntimePaths, target_python: str, targets: list[InstallTarget], allow_online: bool,
+                 upgrade: bool):
         super().__init__()
-        self._args = (paths, target_python, specs, allow_online, upgrade)
+        self._args = (paths, target_python, targets, allow_online, upgrade)
 
     def run(self):
-        paths, target_python, specs, allow_online, upgrade = self._args
+        paths, target_python, targets, allow_online, upgrade = self._args
         try:
             results = service.run_tool_install(
-                paths, target_python, specs, allow_online=allow_online, upgrade=upgrade,
+                paths, target_python, targets, allow_online=allow_online, upgrade=upgrade,
                 progress_cb=self.progress.emit,
             )
             self.finished_ok.emit(results)
@@ -206,6 +207,10 @@ class ToolsView(QWidget):
         self.add_tool_btn.setObjectName("primary")
         self.add_tool_btn.clicked.connect(lambda: self.add_tool())
         left.addWidget(self.add_tool_btn)
+        self.discover_btn = QPushButton("📁 フォルダから一括登録")
+        self.discover_btn.setToolTip("ツールを置いているフォルダを選ぶと、中の各ツールを検出してまとめて登録します")
+        self.discover_btn.clicked.connect(self.discover_tools)
+        left.addWidget(self.discover_btn)
         self.tool_list = QListWidget()
         self.tool_list.setObjectName("toollist")
         self.tool_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
@@ -242,14 +247,17 @@ class ToolsView(QWidget):
                      "バージョンの古い・新しいライブラリがひと目でわかり、ボタン1つで導入できます。")
         sub.setObjectName("muted")
         sub.setAlignment(Qt.AlignCenter)
-        btn = QPushButton("＋ 最初のツールを追加")
+        btn = QPushButton("📁 フォルダから一括登録")
         btn.setObjectName("primary")
-        btn.clicked.connect(lambda: self.add_tool())
+        btn.clicked.connect(self.discover_tools)
+        btn2 = QPushButton("＋ 1件ずつ追加")
+        btn2.clicked.connect(lambda: self.add_tool())
         for x in (icon, msg, sub):
             layout.addWidget(x)
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(btn)
+        row.addWidget(btn2)
         row.addStretch(1)
         layout.addLayout(row)
         layout.addStretch(2)
@@ -280,8 +288,10 @@ class ToolsView(QWidget):
         )
         self.more_btn.setPopupMode(QToolButton.InstantPopup)
         more_menu = QMenu(self.more_btn)
-        more_menu.addAction("requirements.txt を開く", self.open_requirements)
-        more_menu.addAction("requirements.txt のフォルダを開く", lambda: self.open_requirements(folder=True))
+        self.analyze_action = more_menu.addAction("ソースを解析（フローチャート・記載漏れの確認）…", self.analyze_current_tool)
+        more_menu.addSeparator()
+        more_menu.addAction("依存ファイルを開く", self.open_requirements)
+        more_menu.addAction("ツールのフォルダを開く", lambda: self.open_requirements(folder=True))
         more_menu.addSeparator()
         more_menu.addAction("このツールの登録を解除…", self.remove_tool)
         self.more_btn.setMenu(more_menu)
@@ -447,6 +457,9 @@ class ToolsView(QWidget):
             return [theme.pill("読込エラー", theme.ERROR_COLORS)]
         counts = table.summary(tool_id)
         badges = []
+        tool = self.result.registry.find(tool_id) if tool_id else None
+        if tool and tool.language == "node":
+            badges.append(theme.pill("Node.js", theme.MUTED_COLORS))
         if counts.get(LibStatus.MISSING):
             badges.append(theme.pill(f"未インストール {counts[LibStatus.MISSING]}", theme.ERROR_COLORS))
         if counts.get(LibStatus.OLDER):
@@ -457,7 +470,7 @@ class ToolsView(QWidget):
             badges.append(theme.pill(f"要確認 {counts[LibStatus.UNKNOWN]}", theme.CAUTION_COLORS))
         if counts.get(LibStatus.CONFLICT):
             badges.append(theme.pill(f"競合 {counts[LibStatus.CONFLICT]}", theme.CAUTION_COLORS))
-        if not badges:
+        if all(b.text() == "Node.js" for b in badges):
             badges.append(theme.pill("✔ 使えます", theme.OK_COLORS))
         return badges
 
@@ -505,9 +518,10 @@ class ToolsView(QWidget):
         tool = self.result.registry.find(tool_id) if tool_id else None
         self.title_label.setText(tool.name if tool else "すべてのツール")
         self.subtitle_label.setText(
-            (tool.description or tool.requirements) if tool else "全ツールの要件を同時に満たせるかを確認します"
+            (tool.description or tool.tool_dir or tool.requirements) if tool else "全ツールの要件を同時に満たせるかを確認します"
         )
         self.more_btn.setVisible(tool is not None)
+        self.analyze_action.setVisible(bool(tool) and tool.language == "python")
         is_all = tool_id is None
         self.filter_buttons[FILTER_NEEDED].setText("いずれかのツールで必要" if is_all else "このツールで必要")
         self._refresh_banner(tool_id)
@@ -645,8 +659,8 @@ class ToolsView(QWidget):
                 btn.setObjectName("rowaction")
                 bg, fg = STATUS_STYLE[ev.status][:2]
                 btn.setStyleSheet(f"QPushButton {{ border-color:{fg}; color:{fg}; font-weight:bold; }}")
-            btn.clicked.connect(lambda _=False, s=ev.install_spec, u=upgrade, st=ev.status, n=row.name:
-                                self._run_single(n, s, u, st))
+            btn.clicked.connect(lambda _=False, t=ev.target, u=upgrade, st=ev.status, n=row.name:
+                                self._run_single(n, t, u, st))
             lay.addWidget(btn)
         lay.addStretch(1)
         self.table.setCellWidget(r, COL_ACTION, holder)
@@ -688,48 +702,79 @@ class ToolsView(QWidget):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------ 導入・更新
-    def _spec_for(self, row: LibraryRow, ev: RowEval) -> str | None:
-        if ev.install_spec:
-            return ev.install_spec
+    def _target_for(self, row: LibraryRow, ev: RowEval) -> InstallTarget | None:
+        if ev.target:
+            return ev.target
         # 表示中のツールでは不要な行を選んだ場合は、全ツール合算の要件で導入する
-        return row.evaluate(None).install_spec
+        return row.evaluate(None).target
 
-    def _run_single(self, name: str, spec: str, upgrade: bool, status: LibStatus):
+    def _run_single(self, name: str, target: InstallTarget, upgrade: bool, status: LibStatus):
         """行ボタン: ダウングレードだけ確認し、それ以外は即実行する。"""
         if status == LibStatus.NEWER and QMessageBox.question(
             self, "ダウングレードの確認",
             f"{name} はこのツールの要件より新しいバージョンが入っています。\n"
-            f"{spec} の範囲へ戻します。ほかのツールが新しいバージョンを必要としていないか確認してください。\n\n実行しますか？",
+            f"{target.spec} の範囲へ戻します。ほかのツールが新しいバージョンを必要としていないか確認してください。\n\n実行しますか？",
         ) != QMessageBox.Yes:
             return
-        self._start_install([spec], upgrade, confirm=False)
+        self._start_install([target], upgrade, confirm=False)
 
     def install_rows(self, rows: list[tuple[LibraryRow, RowEval]], upgrade: bool):
-        specs, skipped = [], []
+        targets, skipped = [], []
         for row, ev in rows:
-            spec = self._spec_for(row, ev)
-            (specs.append(spec) if spec else skipped.append(row.name))
+            t = self._target_for(row, ev)
+            (targets.append(t) if t else skipped.append(row.name))
         if skipped:
             self._append_log(f"[スキップ] 要件が競合／対象外のため導入できません: {', '.join(skipped)}")
-        self._start_install(specs, upgrade)
+        self._start_install(targets, upgrade)
 
     def install_all_actions(self):
         if self.result is None:
             return
         actions = self.result.table.action_specs(self._current_tool_id())
-        self._start_install([ev.install_spec for _, ev in actions], upgrade=False)
+        self._start_install([ev.target for _, ev in actions], upgrade=False)
 
-    def _start_install(self, specs: list[str], upgrade: bool, confirm: bool = True):
-        if not specs:
+    def install_for_tools(self, tool_ids: list[str]):
+        """フォルダ一括登録の直後: 登録したツールの要対応分をまとめて導入する（重複は除く）。"""
+        if self.result is None:
+            return
+        # 同じライブラリをツールごとに入れ直さないよう、ライブラリ単位で「全ツールの要件を同時に満たす」指定にまとめる
+        targets: list[InstallTarget] = []
+        skipped: list[str] = []
+        for row in self.result.table.rows:
+            evs = [row.evaluate(tid) for tid in tool_ids]
+            if not any(ev.needed and ev.status in ACTION_STATUSES for ev in evs):
+                continue
+            combined = row.evaluate(None)
+            if combined.status == LibStatus.CONFLICT:
+                skipped.append(row.name)
+            elif combined.target and combined.status in ACTION_STATUSES:
+                targets.append(combined.target)
+        if skipped:
+            self._append_log(f"[スキップ] ツール同士の要件が競合するため、ツールを選んで個別に導入してください: {', '.join(skipped)}")
+        if targets:
+            self._start_install(targets, upgrade=False)
+        else:
+            self._append_log("登録したツールは、すべて要件を満たしています。")
+
+    def _start_install(self, targets: list[InstallTarget], upgrade: bool, confirm: bool = True):
+        targets = [t for t in targets if t]
+        if not targets:
             QMessageBox.information(self, "対象なし", "導入・更新が必要なライブラリはありません。")
             return
-        source = "共有フォルダ＋PyPI" if self.online_check.isChecked() else "共有フォルダの .whl のみ（オフライン）"
+        has_pip = any(t.ecosystem == "pip" for t in targets)
+        has_npm = any(t.ecosystem == "npm" for t in targets)
+        sources = []
+        if has_pip:
+            sources.append("Python: " + ("共有フォルダ＋PyPI" if self.online_check.isChecked() else "共有フォルダの .whl のみ（オフライン）"))
+        if has_npm:
+            sources.append("Node.js: npm（各ツールのフォルダへ導入。package.json は変更しません）")
+        source = " ／ ".join(sources)
         if confirm:
             downgrades = [row.name for row, ev in self._rows_cache
-                          if ev.status == LibStatus.NEWER and ev.install_spec in specs]
+                          if ev.status == LibStatus.NEWER and ev.target in targets]
             msg = (
-                f"次の {len(specs)} 件を{'要件の範囲内で最新へ更新' if upgrade else '要件どおりに導入'}します。\n\n"
-                + "\n".join(f"  ・{s}" for s in specs)
+                f"次の {len(targets)} 件を{'要件の範囲内で最新へ更新' if upgrade else '要件どおりに導入'}します。\n\n"
+                + "\n".join(f"  ・{t.label()}" for t in targets)
                 + f"\n\n取得元: {source}"
             )
             if downgrades:
@@ -737,10 +782,11 @@ class ToolsView(QWidget):
             if QMessageBox.question(self, "導入の確認", msg) != QMessageBox.Yes:
                 return
 
-        self._set_busy(True, len(specs))
+        n_steps = sum(1 for t in targets if t.ecosystem == "pip") + len({t.cwd for t in targets if t.ecosystem == "npm"})
+        self._set_busy(True, n_steps)
         self._append_log(f"{'更新' if upgrade else '導入'}を開始します（{source}）…")
         self._worker = ToolInstallWorker(
-            self.paths, self._target_python_getter(), specs, self.online_check.isChecked(), upgrade,
+            self.paths, self._target_python_getter(), targets, self.online_check.isChecked(), upgrade,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_install_finished)
@@ -749,7 +795,7 @@ class ToolsView(QWidget):
 
     def _on_progress(self, text: str):
         self._append_log(text)
-        self._progress_done += 1
+        self._progress_done = min(self._progress_done + 1, self.progress.maximum())
         self.progress.setValue(self._progress_done - 1)
         self.progress_label.setText(f"{text}（{self._progress_done}/{self.progress.maximum()}）")
 
@@ -774,7 +820,8 @@ class ToolsView(QWidget):
         QMessageBox.warning(self, "導入失敗", message)
 
     def _set_busy(self, busy: bool, total: int = 0):
-        for w in (self.rescan_btn, self.install_all_btn, self.add_tool_btn, self.more_btn, self.tool_list, self.table):
+        for w in (self.rescan_btn, self.install_all_btn, self.add_tool_btn, self.discover_btn, self.more_btn,
+                  self.tool_list, self.table):
             w.setEnabled(not busy)
         self.progress.setVisible(busy)
         if busy:
@@ -828,8 +875,52 @@ class ToolsView(QWidget):
         tool = self.result.registry.find(tool_id) if (self.result and tool_id) else None
         if tool is None:
             return
-        path = tools_registry.resolve_requirements_path(self.paths, tool)
+        path = self._tool_folder(tool) if folder else tools_registry.resolve_requirements_path(self.paths, tool)
         if not path.exists():
             QMessageBox.warning(self, "ファイルがありません", f"見つかりません: {path}")
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent if folder else path)))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _tool_folder(self, tool) -> Path:
+        if tool.tool_dir:
+            return Path(tool.tool_dir)
+        return tools_registry.resolve_requirements_path(self.paths, tool).parent
+
+    # ------------------------------------------------------------------ フォルダ一括登録・ソース解析
+    def discover_tools(self):
+        from .discovery_dialog import DiscoveryDialog
+
+        initial = self.result.registry.scan_root if self.result else ""
+        dlg = DiscoveryDialog(self.paths, self._target_python_getter(), initial_root=initial, parent=self)
+        if dlg.exec() != QDialog.Accepted or not dlg.registered_ids:
+            return
+        self._append_log(f"フォルダから {len(dlg.registered_ids)} 件のツールを登録しました")
+        self._selected = dlg.registered_ids[0] if len(dlg.registered_ids) == 1 else ALL_TOOLS
+        self.rescan()
+        if dlg.install_after:
+            self.install_for_tools(dlg.registered_ids)
+
+    def analyze_current_tool(self):
+        from packaging.utils import canonicalize_name
+
+        from ..requirements_file import RequirementsFileError, parse_dependency_file
+        from .analysis_dialog import AnalysisDialog
+
+        tool_id = self._current_tool_id()
+        tool = self.result.registry.find(tool_id) if (self.result and tool_id) else None
+        if tool is None:
+            return
+        folder = self._tool_folder(tool)
+        if not tool.tool_dir and (self.paths.root / "config" / "tools") in folder.parents:
+            QMessageBox.information(
+                self, "ツールのフォルダが不明です",
+                "このツールは requirements.txt だけを共有フォルダにコピーして登録したため、ソースの場所がわかりません。\n"
+                "「フォルダから一括登録」で登録し直すと解析できます。",
+            )
+            return
+        try:
+            declared = {canonicalize_name(r.name) for r in
+                        parse_dependency_file(tools_registry.resolve_requirements_path(self.paths, tool)).requirements}
+        except RequirementsFileError:
+            declared = set()
+        AnalysisDialog(folder, self._target_python_getter(), tool_name=tool.name, declared=declared, parent=self).exec()

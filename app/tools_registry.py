@@ -1,6 +1,7 @@
 """ツール登録簿（runtime/config/tools.json）の読み書き。
 
-「どのツールがどの requirements.txt を必要とするか」を管理する。
+「どのツールがどの依存ファイル（requirements.txt / pyproject.toml / package.json 等）を必要とするか」を管理する。
+フィールド名は互換性のため "requirements" のままだが、中身は依存ファイルのパス全般。
 requirements.txt の場所は次のどちらでもよい:
   - 共有ランタイム内に保存したもの（相対パス。例: config/tools/<id>/requirements.txt）
     → 全端末で同じ内容を参照できる。登録時に「共有ランタイムへ保存」を選ぶとここへコピーされる
@@ -39,14 +40,17 @@ class ToolsRegistryError(Exception):
 class ToolEntry:
     id: str
     name: str
-    requirements: str   # 共有ランタイムルートからの相対パス、または絶対パス
+    requirements: str   # 依存ファイルの場所。共有ランタイムルートからの相対パス、または絶対パス
     description: str = ""
+    language: str = "python"   # "python" / "node"
+    tool_dir: str = ""         # ツール本体のフォルダ（フォルダ一括登録・ソース解析で使う）
 
 
 @dataclass
 class ToolsRegistry:
     tools: list[ToolEntry]
     allow_online: bool = True   # PyPI（インターネット）からの取得を既定で許可するか
+    scan_root: str = ""         # 最後に「フォルダから一括登録」で選んだフォルダ
 
     def find(self, tool_id: str) -> ToolEntry | None:
         return next((t for t in self.tools if t.id == tool_id), None)
@@ -73,12 +77,15 @@ def load_registry(paths: RuntimePaths) -> ToolsRegistry:
                 name=str(t.get("name") or t["id"]),
                 requirements=str(t["requirements"]),
                 description=str(t.get("description", "")),
+                language=str(t.get("language", "python")),
+                tool_dir=str(t.get("tool_dir", "")),
             )
             for t in raw.get("tools", [])
         ]
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
         raise ToolsRegistryError(f"ツール登録簿を読み込めません: {path}（{e}）") from e
-    return ToolsRegistry(tools=tools, allow_online=bool(raw.get("allow_online", True)))
+    return ToolsRegistry(tools=tools, allow_online=bool(raw.get("allow_online", True)),
+                         scan_root=str(raw.get("scan_root", "")))
 
 
 def save_registry(paths: RuntimePaths, registry: ToolsRegistry) -> Path:
@@ -86,6 +93,7 @@ def save_registry(paths: RuntimePaths, registry: ToolsRegistry) -> Path:
     data = {
         "schema_version": SCHEMA_VERSION,
         "allow_online": registry.allow_online,
+        "scan_root": registry.scan_root,
         "tools": [asdict(t) for t in registry.tools],
     }
     try:
@@ -105,8 +113,10 @@ def make_tool_id(name: str, existing: set[str]) -> str:
 
 
 def register_tool(paths: RuntimePaths, name: str, source_requirements: Path,
-                  description: str = "", copy_to_runtime: bool = True) -> ToolEntry:
-    """ツールを登録する。copy_to_runtime=True なら共有ランタイム内へ requirements.txt をコピーして保存する。"""
+                  description: str = "", copy_to_runtime: bool = True,
+                  language: str = "python", tool_dir: str = "") -> ToolEntry:
+    """ツールを登録する。copy_to_runtime=True なら共有ランタイム内へ依存ファイルをコピーして保存する。
+    （npm は導入先が package.json のフォルダになるため、常に元の場所を参照する）"""
     name = name.strip()
     if not name:
         raise ToolsRegistryError("ツール名を入力してください。")
@@ -119,8 +129,8 @@ def register_tool(paths: RuntimePaths, name: str, source_requirements: Path,
         raise ToolsRegistryError(f"同名のツールが既に登録されています: {name}")
     tool_id = make_tool_id(name, {t.id for t in registry.tools})
 
-    if copy_to_runtime:
-        rel = Path("config") / "tools" / tool_id / "requirements.txt"
+    if copy_to_runtime and language != "node":
+        rel = Path("config") / "tools" / tool_id / source_requirements.name
         dest = paths.root / rel
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -131,7 +141,8 @@ def register_tool(paths: RuntimePaths, name: str, source_requirements: Path,
     else:
         req_value = str(source_requirements.resolve())
 
-    entry = ToolEntry(id=tool_id, name=name, requirements=req_value, description=description.strip())
+    entry = ToolEntry(id=tool_id, name=name, requirements=req_value, description=description.strip(),
+                      language=language, tool_dir=tool_dir or str(source_requirements.parent.resolve()))
     registry.tools.append(entry)
     save_registry(paths, registry)
     return entry
@@ -141,4 +152,21 @@ def unregister_tool(paths: RuntimePaths, tool_id: str) -> None:
     """登録簿から外すだけ（requirements.txt 自体は削除しない）。"""
     registry = load_registry(paths)
     registry.tools = [t for t in registry.tools if t.id != tool_id]
+    save_registry(paths, registry)
+
+
+def is_registered(registry: ToolsRegistry, paths: RuntimePaths, tool_dir: Path) -> ToolEntry | None:
+    """そのフォルダのツールが登録済みか（ツールのフォルダ、または依存ファイルの置き場所で判定）。"""
+    tool_dir = tool_dir.resolve()
+    for t in registry.tools:
+        if t.tool_dir and Path(t.tool_dir).resolve() == tool_dir:
+            return t
+        if resolve_requirements_path(paths, t).resolve().parent == tool_dir:
+            return t
+    return None
+
+
+def save_scan_root(paths: RuntimePaths, scan_root: str) -> None:
+    registry = load_registry(paths)
+    registry.scan_root = scan_root
     save_registry(paths, registry)

@@ -6,6 +6,8 @@ pip install --no-index --find-links=<wheels> "name==version" の形で実行す�
 """
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -105,6 +107,47 @@ def install_specs(
             tail = (proc.stderr or proc.stdout or "").strip().splitlines()
             results.append(SyncResult(spec, "", False, tail[-1] if tail else "不明なエラー"))
     return results
+
+
+def find_npm() -> str | None:
+    # Windowsでは npm.cmd。PATH 上に無ければ既定のインストール先も探す
+    found = shutil.which("npm") or shutil.which("npm.cmd")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("APPDATA", "")):
+        cand = Path(base) / ("nodejs" if "Program" in base else "npm") / "npm.cmd"
+        if base and cand.exists():
+            return str(cand)
+    return None
+
+
+def install_npm(
+    cwd: str,
+    specs: list[str],
+    progress_cb: Callable[[str], None] | None = None,
+    timeout: int = 900,
+) -> list[SyncResult]:
+    """package.json のあるフォルダで npm install を実行する。
+
+    --no-save: package.json / package-lock.json を書き換えない（ツールの依存定義は利用者のもの）。
+    1フォルダ分をまとめて1回で実行し、結果は指定ごとに同じものを返す。
+    """
+    npm = find_npm()
+    if npm is None:
+        return [SyncResult(s, "", False, "Node.js（npm）が見つかりません。Node.js をインストールしてください") for s in specs]
+    if progress_cb:
+        progress_cb(f"npm install 中（{Path(cwd).name}）: {' '.join(specs)}")
+    try:
+        proc = subprocess.run(
+            [npm, "install", "--no-save", "--no-audit", "--no-fund", *specs],
+            cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return [SyncResult(s, "", False, f"実行エラー: {e}") for s in specs]
+    tail = (proc.stdout if proc.returncode == 0 else (proc.stderr or proc.stdout) or "").strip().splitlines()
+    message = tail[-1] if tail else ("完了" if proc.returncode == 0 else "不明なエラー")
+    return [SyncResult(s, "", proc.returncode == 0, message) for s in specs]
 
 
 def build_python_install_hint(installer_path: Path) -> str:

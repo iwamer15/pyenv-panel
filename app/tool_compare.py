@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 
 from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -159,12 +160,29 @@ def detect_conflicts(reqs_by_tool: dict[str, ToolRequirement], tool_names: dict[
     return messages
 
 
+@dataclass(frozen=True)
+class InstallTarget:
+    """導入1件分。pip は対象Pythonへ、npm は cwd（package.json のフォルダ）へ導入する。"""
+    spec: str
+    ecosystem: str = "pip"
+    cwd: str = ""
+
+    def label(self) -> str:
+        return f"[npm] {self.spec}（{Path(self.cwd).name}）" if self.ecosystem == "npm" else self.spec
+
+
 @dataclass
 class RowEval:
     needed: bool
     specifier: str
     status: LibStatus
-    install_spec: str | None   # pip install に渡す文字列（needed でない場合は None）
+    install_spec: str | None   # 導入コマンドに渡す文字列（needed でない場合は None）
+    ecosystem: str = "pip"
+    cwd: str = ""
+
+    @property
+    def target(self) -> InstallTarget | None:
+        return InstallTarget(self.install_spec, self.ecosystem, self.cwd) if self.install_spec else None
 
 
 @dataclass
@@ -175,9 +193,14 @@ class LibraryRow:
     reqs: dict[str, ToolRequirement] = field(default_factory=dict)       # このPCで必要な要件（tool_id → 要件）
     excluded: dict[str, ToolRequirement] = field(default_factory=dict)   # 環境マーカーで対象外になった要件
     conflicts: list[str] = field(default_factory=list)
+    ecosystem: str = "pip"
 
     def evaluate(self, tool_id: str | None) -> RowEval:
         """tool_id=None は全ツール合算（すべてのバージョン指定を同時に満たす必要がある）。"""
+        if tool_id is None and self.ecosystem == "npm":
+            # npm はツールのフォルダごとに導入されるため、行は常に1ツール分
+            only = next(iter(self.reqs), None)
+            return self.evaluate(only) if only else RowEval(False, "", LibStatus.NOT_APPLICABLE, None)
         if tool_id is None:
             reqs = list(self.reqs.values())
             if not reqs:
@@ -196,7 +219,9 @@ class LibraryRow:
             if tool_id in self.excluded:
                 return RowEval(False, self.excluded[tool_id].specifier, LibStatus.NOT_APPLICABLE, None)
             return RowEval(False, "", LibStatus.NOT_REQUIRED, None)
-        return RowEval(True, req.specifier, compare_version(self.installed_version, req.specifier), req.install_spec())
+        return RowEval(True, req.raw_spec if req.ecosystem == "npm" else req.specifier,
+                       compare_version(self.installed_version, req.specifier), req.install_spec(),
+                       req.ecosystem, req.cwd)
 
 
 @dataclass
@@ -229,18 +254,21 @@ def build_library_table(
     tool_names: dict[str, str],
     installed: dict[str, str],
     marker_env: dict[str, str] | None = None,
+    npm_installed: dict[str, str] | None = None,
     tool_warnings: dict[str, list[str]] | None = None,
     tool_errors: dict[str, str] | None = None,
 ) -> LibraryTable:
-    """installed は {パッケージ名: バージョン}（名前の表記揺れはここで正規化する）。"""
+    """installed は {パッケージ名: バージョン}（名前の表記揺れはここで正規化する）。
+    npm_installed は {"npm:<tool_id>:<name>": バージョン}（各ツールの node_modules の実態）。"""
     installed_norm = {canonicalize_name(k): v for k, v in installed.items()}
+    installed_norm.update(npm_installed or {})
     rows: dict[str, LibraryRow] = {}
 
     for tool_id, reqs in tool_reqs.items():
         for req in reqs:
             row = rows.get(req.key)
             if row is None:
-                row = rows[req.key] = LibraryRow(req.key, req.name, installed_norm.get(req.key))
+                row = rows[req.key] = LibraryRow(req.key, req.name, installed_norm.get(req.key), ecosystem=req.ecosystem)
             target = row.reqs if marker_applies(req.marker, marker_env) else row.excluded
             if tool_id in target:
                 # 同じファイル内で同じライブラリが複数行ある場合は条件を AND で結合する
@@ -249,7 +277,8 @@ def build_library_table(
                 prev.specifier = str(SpecifierSet(merged)) if merged else ""
                 prev.extras = sorted(set(prev.extras) | set(req.extras))
             else:
-                target[tool_id] = ToolRequirement(req.name, req.key, req.specifier, list(req.extras), req.marker, req.source)
+                target[tool_id] = ToolRequirement(req.name, req.key, req.specifier, list(req.extras), req.marker,
+                                                  req.source, req.ecosystem, req.raw_spec, req.cwd)
 
     for row in rows.values():
         row.conflicts = detect_conflicts(row.reqs, tool_names)

@@ -43,7 +43,7 @@ python -m app.main
 2. `%APPDATA%\PyEnvPanel\config.ini` の `[runtime] root=...`
 3. 本番既定値（`app/config.py` の `DEFAULT_RUNTIME_ROOT`、実際のUNCパスに書き換えて使用）
 4. exe実行時: exeと同じフォルダの `runtime/` → `sample_runtime/`
-   （Releasesの `PyEnvPanel-dist.zip` を展開して `PyEnvPanel.exe` を起動すれば、設定なしでサンプルが表示される）
+   （配布用の `PyEnvPanel-dist.zip` を展開して `PyEnvPanel.exe` を起動すれば、設定なしでサンプルが表示される）
 5. 開発用フォールバック: このリポジトリ同梱の `sample_runtime/`
 
 対象Python・共有フォルダは、画面上部の環境バーの「変更…」からも切り替えられる（`config.ini` に保存される。
@@ -77,65 +77,27 @@ python -m app.main
 アイコン（`packaging/app.ico`）とバージョンリソース（`packaging/version_info.txt`）はプレースホルダなので、
 実運用時は組織のロゴ・製品名に差し替えてください。
 
-macOS/LinuxではWindows向けexeは作れません（クロスビルド不可）。次章のGitHub Actionsを使うか、
-Windows実機・VMで `build.ps1` を実行してください。
+macOS/LinuxではWindows向けexeは作れません（クロスビルド不可）。CI（`.github/workflows/build.yml`、
+windows-latest ランナー）か、Windows実機・VMで `build.ps1` を実行してください。
 
-## GitHub Actionsでの自動ビルド・配布
+CIでは `v*.*.*` 形式のタグを作成すると、次の2つを配布物として作成します。
 
-`.github/workflows/build.yml` により、以下が自動化されています。
+- `PyEnvPanel.exe` — 単体exe
+- `PyEnvPanel-dist.zip` — そのタグ時点のソース一式 + `PyEnvPanel.exe`。
+  展開して `PyEnvPanel.exe` を起動すると、同梱の `sample_runtime/` が自動で読み込まれる
 
-- `main` への push / PR / 手動実行: windows-latest ランナーでビルドが通ることを検証し、
-  ビルド成果物をArtifactsに保存（動作確認用）
-- `v*.*.*` 形式のタグをpushしたとき: 上記に加えてGitHub Releasesを自動作成し、次の2つを添付する
-  - `PyEnvPanel.exe` — 単体exe。すぐ実行したいだけならこちらで十分
-  - `PyEnvPanel-dist.zip` — そのタグ時点の**ソース一式 + `PyEnvPanel.exe` を1つにまとめたzip**。
-    `git archive` でその時点のリポジトリ内容（`.venv`/`target_env`/`build`/`dist`等の
-    gitignore対象は含まれない）をそのまま同梱するため、実行だけでなく手元で改修・再ビルドする
-    保守用途にも使える
-
-```bash
-git tag v0.2.0
-git push origin v0.2.0
-```
-
-Windows端末側の利用者は、GitHubリポジトリの Releases ページ（最新版の固定リンクは
-`https://github.com/<owner>/<repo>/releases/latest/download/PyEnvPanel.exe` または
-`https://github.com/<owner>/<repo>/releases/latest/download/PyEnvPanel-dist.zip`）を開くだけで
-ダウンロードできます（privateリポジトリの場合はログイン、またはAPI経由でのトークン認証が必要）。
-
-## Claude Codeへの引き継ぎ手順（このプロトタイプをGitHubに公開する）
-
-このzipを展開したフォルダで、ローカルのClaude Code（ターミナル版）を起動し、以下を依頼してください。
-
-1. リポジトリ化とpush
-   ```bash
-   cd pyenv-panel   # 展開したフォルダ
-   git init   # 既にgit化済みの場合は不要
-   git add -A
-   git commit -m "Initial prototype"
-   gh repo create <組織 or 個人>/pyenv-panel --private --source=. --remote=origin --push
-   ```
-2. 動作確認: `python -m app.main` がローカルで起動すること、`sample_runtime/` を使ったデモが動くこと
-3. タグを打ってGitHub Actionsのビルドを走らせる
-   ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
-4. Actionsタブでビルド成功を確認し、Releasesページにexeが添付されていることを確認
-
-その後、実運用に向けて以下をClaude Codeで進めるのがおすすめです（優先度順の目安）。
+## 実運用に向けた残作業
 
 - [x] 管理者モードからのマニフェスト編集UI（[実装済み](#マニフェスト編集管理者モード)。手動でのJSON編集は不要になった）
 - [x] タスクスケジューラ連携による定期自己診断・自動レポート送信（[実装済み](#定期自己診断タスクスケジューラ連携)）
 - [x] 共有サーバのアクセス権設定（config/python/wheelsは読取専用、statusは自ホスト名のみ書込可）用のスクリプトを用意
       （[実装済み](#共有サーバのアクセス権設定)。実際のAD/グループ名を渡してWindows実機・実サーバで実行するのはIT側の作業）
+- [x] フォルダから一括登録・ソース解析による requirements.txt 作成（[実装済み](#フォルダから一括登録)）
 - [ ] 実際の組織標準ライブラリ（requests / numpy / pandas 等）用に `sample_runtime/config/manifest.json`
   と `sample_runtime/wheels/` を差し替え、UNC共有サーバの実パスに合わせて `DEFAULT_RUNTIME_ROOT` を更新
-  — 貴社の標準パッケージ一覧・実UNCパスが必要（未着手）
 - [ ] `runtime/python/<version>/` に組織標準のPythonインストーラ（python.org公式インストーラ）を配置し、
-  Windows実機で「Pythonをインストール」ボタンの動作を検証（このプロトタイプはロジックのみモックで検証済み）
-  — Windows実機での検証が必要（未着手）
-- [ ] exeの社内配布・コードサイニング証明書での署名 — 貴社のコード署名証明書が必要（未着手）
+  Windows実機で「Pythonをインストール」ボタンの動作を検証（ロジックのみモックで検証済み）
+- [ ] exeの社内配布・コードサイニング証明書での署名
 
 ### マニフェスト編集（管理者モード）
 
@@ -267,6 +229,54 @@ python -m app.main tools --tool report-tool --install --online   # PyPIからの
 サンプル（`sample_runtime/config/tools.json`）には3ツールを登録してあり、`six`（固定値）と
 `setuptools`（範囲指定）でツール同士が競合する例、`pywin32`（Windowsのみ）が対象外になる例を含む。
 
+### フォルダから一括登録
+
+「📁 フォルダから一括登録」でツールを置いているフォルダを選ぶと、その直下の各フォルダを1ツールとして検出する
+（[app/tool_discovery.py](app/tool_discovery.py)・[app/ui/discovery_dialog.py](app/ui/discovery_dialog.py)）。
+拡張子を集計して言語を判定し、依存ライブラリの一覧ファイルを探す。
+
+| 言語 | 依存ライブラリの一覧 | 導入方法 |
+|---|---|---|
+| Python | `requirements.txt` → `pyproject.toml`（`[project].dependencies` / Poetry）→ `Pipfile` → `setup.cfg` の順に採用 | pip（対象Pythonへ） |
+| Node.js | `package.json`（dependencies / devDependencies） | `npm install --no-save`（各ツールのフォルダへ。package.json は変更しない） |
+| その他（PowerShell・バッチ・R・VBA など） | — | 一覧に表示するのみ（対象外） |
+
+- チェックしたツールをまとめて登録し、「登録後、足りないライブラリをまとめて導入する」がONなら続けて導入する。
+  複数ツールが同じライブラリを使う場合は、全ツールの要件を同時に満たす指定で1回だけ導入する（競合するものはスキップしてログに出す）
+- Node.js の `^1.2.3` / `~1.2.3` / `1.x` / `>=1 <2` 等は、比較用にPEP 440の範囲へ変換して古い・新しいを判定する
+  （`||` は先頭の候補のみ、git/URL/ローカル指定は比較対象外）。Node.js（npm）がPCに無い場合は導入時にその旨を表示する
+- 共有フォルダにコピーするかどうかを選べる（既定はOFF＝各ツールのフォルダのファイルを直接参照し、更新がそのまま反映される）
+
+### ソース解析（依存ライブラリ一覧の自動作成・フローチャート）
+
+依存ライブラリの一覧が無い Python ツールは、一括登録画面の「解析して作成…」でソースを解析し、
+requirements.txt を作ってから登録できる（[app/py_analyzer.py](app/py_analyzer.py)・[app/ui/analysis_dialog.py](app/ui/analysis_dialog.py)）。
+登録済みツールも「ツールの操作 ▾ → ソースを解析」で、依存ファイルに書かれていない import が無いかを確認できる。
+
+1. 全 `.py` / `.ipynb` の import 文を構文解析（`ast`）で集める。`try/except ImportError` 内のものは「任意」扱い
+2. 標準ライブラリ（対象Pythonの `sys.stdlib_module_names`）と、ツール自身のファイル・フォルダ名を除外する
+3. import 名を pip のパッケージ名へ変換する
+   - 対象Pythonにインストール済み: `importlib.metadata.packages_distributions()` で正確に変換
+   - 未インストール: 既知の対応表（`cv2`→`opencv-python`、`PIL`→`Pillow`、`sklearn`→`scikit-learn` 等）、無ければ import 名のまま（推定）
+   - ROS2（`rclpy`・`*_msgs` 等）や `google.colab` など pip で入らないものは、コメント行として残す
+4. 対象Pythonのインストール済みバージョンで `==`（または `>=` / `~=` / 指定なし）を付けてプレビューし、
+   確認後にツールのフォルダへ `requirements.txt` として保存する（既存の requirements.txt は上書きしない）
+
+フローチャートはアプリ内で描画する（ネットにつながらないPCでも表示できる）。
+
+- 処理の流れ: 起点ファイル（`if __name__ == "__main__"` を持つファイル等）から呼ばれる関数を順に並べ、
+  自作関数の中身を2段まで右に展開する。外部ライブラリの呼び出しは色分けし、未インストールのものは赤で表示
+- モジュール構成: 起動ファイル → 自作モジュール → 外部ライブラリの参照関係
+- 「Mermaid形式でコピー」で、Markdown資料に貼り付けられる形で書き出せる
+
+CLIでも同じことができる。
+
+```powershell
+python -m app.main discover C:\Tools                 # フォルダ配下のツールと言語・依存ファイルを一覧
+python -m app.main analyze C:\Tools\my_tool --mermaid # import 解析結果（requirements.txt の案）と処理の流れ
+python -m app.main analyze C:\Tools\my_tool --write   # ツールのフォルダに requirements.txt を保存（既存は上書きしない）
+```
+
 ## ディレクトリ構成
 
 ```
@@ -281,14 +291,19 @@ prototype/
 │  ├─ status.py              端末レポートの読み書き
 │  ├─ service.py             GUI/CLI共通のサービス層
 │  ├─ cli.py                 ヘッドレス自己診断（`app.main check`）／ツール別比較（`app.main tools`）
-│  ├─ requirements_file.py   ツールごとの requirements.txt の解析
+│  ├─ requirements_file.py   依存ファイルの解析（requirements.txt / pyproject.toml / Pipfile / setup.cfg / package.json）
 │  ├─ tools_registry.py      ツール登録簿（runtime/config/tools.json）の読み書き
 │  ├─ tool_compare.py        要件とインストール済バージョンの比較（古い/新しい/一致）・競合検出
+│  ├─ tool_discovery.py      フォルダ配下のツール検出（言語判定・依存ファイル探索）
+│  ├─ py_analyzer.py         import 解析・requirements.txt 作成・フローチャート用データ
 │  ├─ ui/
 │  │  ├─ main_window.py      サイドバーでの画面切替・環境バー（対象Python／共有フォルダの変更）
 │  │  ├─ terminal_view.py    端末モード画面
 │  │  ├─ tools_view.py       ツール別ライブラリ画面
 │  │  ├─ theme.py            全画面共通のスタイルシート・バッジ部品
+│  │  ├─ discovery_dialog.py フォルダから一括登録ダイアログ
+│  │  ├─ analysis_dialog.py  ソース解析ダイアログ（フローチャート・requirements.txt プレビュー）
+│  │  ├─ flowchart.py        フローチャート描画（QGraphicsView）
 │  │  ├─ admin_view.py       管理者モード画面
 │  │  └─ manifest_editor.py  マニフェスト編集ダイアログ（管理者モードから起動）
 │  └─ main.py                エントリポイント（GUI／`check`サブコマンドでヘッドレス実行を振り分け）
@@ -300,7 +315,7 @@ prototype/
 │  ├─ register_scheduled_task.ps1   定期自己診断タスクの登録／解除
 │  └─ setup_runtime_acl.ps1         共有ランタイムのNTFSアクセス権設定
 ├─ build.ps1                  Windows実機用ビルドスクリプト
-├─ .github/workflows/build.yml  GitHub Actionsビルド・リリース定義
+├─ .github/workflows/build.yml  CIでのexeビルド定義
 ├─ sample_runtime/            UNC共有サーバを模したサンプルデータ（開発・デモ用）
 ├─ requirements.txt
 ├─ requirements-dev.txt       requirements.txt + pyinstaller
@@ -320,7 +335,7 @@ prototype/
   （実際のWindowsインストーラ実行はWindows実機での確認が必要）
 - `pyenv_panel.spec` を実際にPyInstallerでビルドし、生成物が起動することを確認
   （このセッションはLinux環境のためLinuxバイナリでの検証。Windows向けexeの生成自体は
-  GitHub Actions（windows-latest）またはWindows実機で行う必要がある）
+  CI（windows-latest）またはWindows実機で行う必要がある）
 
 ### 追加実装分の動作確認（マニフェスト編集・タスクスケジューラ連携・ACLスクリプト）
 

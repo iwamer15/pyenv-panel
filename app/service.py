@@ -10,9 +10,9 @@ from .config import RuntimePaths, write_user_config
 from .manifest import ManifestData, ManifestError, load_manifest
 from .models import ScanReport, SyncResult
 from .python_installer import PythonInstallResult, install_python_silently
-from .requirements_file import RequirementsFileError, parse_requirements_file
-from .syncer import install_specs, sync_packages
-from .tool_compare import LibraryTable, build_library_table
+from .requirements_file import RequirementsFileError, parse_dependency_file
+from .syncer import install_npm, install_specs, sync_packages
+from .tool_compare import InstallTarget, LibraryTable, build_library_table
 
 
 def run_scan(paths: RuntimePaths, target_python: str, group: str = "default") -> tuple[ManifestData, ScanReport]:
@@ -80,13 +80,20 @@ class ToolsScanResult:
 def run_tools_scan(paths: RuntimePaths, target_python: str) -> ToolsScanResult:
     registry = tools_registry.load_registry(paths)
 
-    tool_reqs, warnings, errors = {}, {}, {}
+    tool_reqs, warnings, errors, npm_installed = {}, {}, {}, {}
     for tool in registry.tools:
         try:
-            parsed = parse_requirements_file(tools_registry.resolve_requirements_path(paths, tool))
+            parsed = parse_dependency_file(tools_registry.resolve_requirements_path(paths, tool))
         except RequirementsFileError as e:
             errors[tool.id] = str(e)
             continue
+        for req in parsed.requirements:
+            if req.ecosystem == "npm":
+                # npm はツールのフォルダごとに導入されるので、行もツールごとに分ける
+                req.key = f"npm:{tool.id}:{req.name.lower()}"
+                version = read_node_module_version(Path(req.cwd), req.name)
+                if version:
+                    npm_installed[req.key] = version
         tool_reqs[tool.id] = parsed.requirements
         if parsed.warnings:
             warnings[tool.id] = parsed.warnings
@@ -100,6 +107,7 @@ def run_tools_scan(paths: RuntimePaths, target_python: str) -> ToolsScanResult:
         {t.id: t.name for t in registry.tools},
         installed,
         marker_env=marker_env,
+        npm_installed=npm_installed,
         tool_warnings=warnings,
         tool_errors=errors,
     )
@@ -115,15 +123,46 @@ def resolve_wheels_dir(paths: RuntimePaths) -> Path:
     return wheelhouse if wheelhouse.is_absolute() else paths.root / wheelhouse
 
 
+def read_node_module_version(cwd: Path, name: str) -> str | None:
+    """node_modules/<name>/package.json に書かれた実際の導入済みバージョン。"""
+    import json
+
+    pkg = cwd / "node_modules" / Path(*name.split("/")) / "package.json"
+    try:
+        return json.loads(pkg.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        return None
+
+
 def run_tool_install(
     paths: RuntimePaths,
     target_python: str,
-    specs: list[str],
+    targets: list[InstallTarget],
     allow_online: bool,
     upgrade: bool = False,
     progress_cb=None,
 ) -> list[SyncResult]:
-    return install_specs(
-        target_python, specs, resolve_wheels_dir(paths),
-        allow_online=allow_online, upgrade=upgrade, progress_cb=progress_cb,
-    )
+    """pip の対象は対象Pythonへ、npm の対象は各ツールのフォルダへ導入する。"""
+    pip_specs = [t.spec for t in targets if t.ecosystem == "pip"]
+    results: list[SyncResult] = []
+    if pip_specs:
+        results += install_specs(
+            target_python, pip_specs, resolve_wheels_dir(paths),
+            allow_online=allow_online, upgrade=upgrade, progress_cb=progress_cb,
+        )
+    by_cwd: dict[str, list[str]] = {}
+    for t in targets:
+        if t.ecosystem == "npm":
+            by_cwd.setdefault(t.cwd, []).append(t.spec)
+    for cwd, specs in by_cwd.items():
+        results += install_npm(cwd, specs, progress_cb=progress_cb)
+    return results
+
+
+def write_generated_requirements(tool_dir: Path, text: str) -> Path:
+    """自動作成した requirements.txt をツールのフォルダに保存する。既存ファイルは上書きしない。"""
+    path = Path(tool_dir) / "requirements.txt"
+    if path.exists():
+        raise FileExistsError(f"既に requirements.txt があるため保存しませんでした: {path}")
+    path.write_text(text, encoding="utf-8")
+    return path

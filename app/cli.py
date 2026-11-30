@@ -175,18 +175,66 @@ def run_tools(tool_id: str | None = None, install: bool = False, online: bool | 
     if not actions:
         print("すべて要件を満たしています。")
         return 0
-    print(f"要対応: {len(actions)} 件（{', '.join(ev.install_spec for _, ev in actions)}）")
+    print(f"要対応: {len(actions)} 件（{', '.join(ev.target.label() for _, ev in actions)}）")
     if not install:
         return 1
 
     allow_online = result.registry.allow_online if online is None else online
     results = service.run_tool_install(
-        paths, target_python, [ev.install_spec for _, ev in actions],
+        paths, target_python, [ev.target for _, ev in actions],
         allow_online=allow_online, progress_cb=print,
     )
     for r in results:
         print(f"  [{'OK' if r.success else 'NG'}] {r.name}: {r.message}")
     return 0 if all(r.success for r in results) else 1
+
+
+def run_discover(folder: str) -> int:
+    """指定フォルダ配下のツールを一覧表示する（登録はしない）。"""
+    from pathlib import Path
+
+    from .tool_discovery import discover_tools
+
+    try:
+        tools = discover_tools(Path(folder))
+    except FileNotFoundError as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 2
+    for t in tools:
+        dep = t.dependency_file.name if t.dependency_file else ("（なし: analyze で作成できます）" if t.primary_language == "Python" else "-")
+        print(f"{t.name:<30} {t.primary_language:<10} 依存ファイル: {dep:<20} {t.languages_label()}")
+    return 0
+
+
+def run_analyze(folder: str, write: bool, mermaid: bool) -> int:
+    """Pythonツールの import 文を解析し、requirements.txt の案と処理の流れを表示する。"""
+    from pathlib import Path
+
+    from . import py_analyzer
+
+    root = Path(folder)
+    if not root.is_dir():
+        print(f"[ERROR] フォルダが見つかりません: {root}", file=sys.stderr)
+        return 2
+    analysis = py_analyzer.analyze_project(root, resolve_target_python())
+    for w in analysis.warnings:
+        print(f"[WARN] {w}")
+    text = py_analyzer.build_requirements_text(py_analyzer.default_choices(analysis), python_version=analysis.python_version)
+    print(text)
+    if mermaid:
+        for entry in analysis.entry_files[:3]:
+            print(f"--- 処理の流れ: {entry.rel}")
+            print(py_analyzer.flow_to_mermaid(py_analyzer.build_flow(analysis, entry)))
+        print("--- モジュール構成")
+        print(py_analyzer.module_graph_to_mermaid(analysis))
+    if write:
+        try:
+            path = service.write_generated_requirements(root, text)
+        except FileExistsError as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            return 1
+        print(f"保存しました: {path}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -213,6 +261,14 @@ def build_parser() -> argparse.ArgumentParser:
     online = tools_p.add_mutually_exclusive_group()
     online.add_argument("--online", dest="online", action="store_true", default=None, help="PyPIからの取得を許可する")
     online.add_argument("--offline", dest="online", action="store_false", help="共有ホイールハウスのみから導入する")
+
+    disc_p = sub.add_parser("discover", help="指定フォルダ配下のツール（言語・依存ファイル）を一覧表示する")
+    disc_p.add_argument("folder")
+
+    an_p = sub.add_parser("analyze", help="Pythonツールの import 文から requirements.txt の案を作る")
+    an_p.add_argument("folder")
+    an_p.add_argument("--write", action="store_true", help="ツールのフォルダに requirements.txt として保存する（既存ファイルは上書きしない）")
+    an_p.add_argument("--mermaid", action="store_true", help="処理の流れ・モジュール構成をMermaid形式で出力する")
     return parser
 
 
@@ -224,6 +280,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_check(group=args.group, auto_sync=args.sync)
     if args.command == "tools":
         return run_tools(tool_id=args.tool, install=args.install, online=args.online)
+    if args.command == "discover":
+        return run_discover(args.folder)
+    if args.command == "analyze":
+        return run_analyze(args.folder, write=args.write, mermaid=args.mermaid)
 
     parser.print_help()
     return 1
