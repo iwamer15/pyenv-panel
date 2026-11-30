@@ -1,4 +1,4 @@
-"""ソース解析ダイアログ。
+"""ソース解析（AnalysisPanel: ツール詳細の「構成」タブに埋め込む / AnalysisDialog: 一括登録画面から開く）。
 
 依存ライブラリの一覧が無い（または内容を確かめたい）Pythonツールについて
   - 左: フローチャート（処理の流れ / モジュール構成）
@@ -12,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QBrush, QColor, QGuiApplication
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+    QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
     QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -38,31 +38,31 @@ class AnalyzeWorker(QThread):
             self.failed.emit(str(e))
 
 
-class AnalysisDialog(QDialog):
-    """saved_path: 保存した requirements.txt（保存しなかった場合は None）。"""
+class AnalysisPanel(QWidget):
+    """saved_path: 保存した requirements.txt（保存しなかった場合は None）。保存すると saved を発行する。"""
+    saved = Signal(object)
 
-    def __init__(self, tool_dir: Path, target_python: str, tool_name: str = "",
-                 declared: set[str] | None = None, parent=None):
+    def __init__(self, tool_dir: Path, target_python: str, declared: set[str] | None = None,
+                 embedded: bool = False, parent=None):
         super().__init__(parent)
         self.tool_dir = Path(tool_dir)
         self.target_python = target_python
         self.analysis: py_analyzer.Analysis | None = None
         self.saved_path: Path | None = None
         self._declared = declared
+        self._embedded = embedded
         self._updating = False
-
-        self.setWindowTitle(f"ソース解析 — {tool_name or self.tool_dir.name}")
-        self.resize(1320, 820)
+        self._worker = None
         self._build_ui()
-        self._start()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        head = QLabel(f"<b style='font-size:16px'>{self.tool_dir.name}</b>　"
-                      f"<span style='color:#64748b'>{self.tool_dir}</span>")
-        root.addWidget(head)
+        root.setContentsMargins(0, 0, 0, 0) if self._embedded else root.setContentsMargins(16, 12, 16, 12)
+        if not self._embedded:
+            head = QLabel(f"<b style='font-size:16px'>{self.tool_dir.name}</b>　"
+                          f"<span style='color:#64748b'>{self.tool_dir}</span>")
+            root.addWidget(head)
         intro = QLabel(
             "ソースコードの import 文を解析して、このツールが使う外部ライブラリを洗い出しました。"
             "左のフローチャートで処理の流れを確認し、右の一覧で内容を確かめてから保存してください。"
@@ -86,18 +86,14 @@ class AnalysisDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("起点:"))
         self.entry_combo = QComboBox()
-        self.entry_combo.setMinimumWidth(260)
+        self.entry_combo.setMinimumWidth(160)
         self.entry_combo.currentIndexChanged.connect(self._show_flow)
         top.addWidget(self.entry_combo, 1)
-        for text, factor in (("－", 1 / 1.25), ("＋", 1.25)):
-            b = QPushButton(text)
-            b.setFixedWidth(34)
-            b.clicked.connect(lambda _=False, f=factor: self._current_chart().zoom(f))
-            top.addWidget(b)
-        fit = QPushButton("全体表示")
+        fit = QPushButton("全体")
+        fit.setToolTip("図全体を表示します")
         fit.clicked.connect(lambda: self._current_chart().fit())
         top.addWidget(fit)
-        self.copy_mermaid_btn = QPushButton("Mermaid形式でコピー")
+        self.copy_mermaid_btn = QPushButton("Mermaidでコピー")
         self.copy_mermaid_btn.setToolTip("ドキュメント（Markdown）に貼り付けられる形式で、表示中の図をコピーします")
         self.copy_mermaid_btn.clicked.connect(self._copy_mermaid)
         top.addWidget(self.copy_mermaid_btn)
@@ -109,7 +105,7 @@ class AnalysisDialog(QDialog):
         self.tabs.addTab(self.module_view, "モジュール構成")
         self.tabs.currentChanged.connect(lambda i: self.entry_combo.setEnabled(i == 0))
         ll.addWidget(self.tabs, 1)
-        hint = QLabel("ドラッグで移動、Ctrl＋ホイールで拡大縮小。点線の先は、その関数の中で呼んでいる処理です。")
+        hint = QLabel("ドラッグで移動・Ctrl＋ホイールで拡大。点線の先はその関数の中の処理")
         hint.setObjectName("muted")
         hint.setStyleSheet("font-size:12px;")
         ll.addWidget(hint)
@@ -117,11 +113,13 @@ class AnalysisDialog(QDialog):
 
         # 右: ライブラリ一覧とプレビュー
         right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("検出した外部ライブラリ")
-        title.setObjectName("h2")
-        rl.addWidget(title)
+        outer = QVBoxLayout(right)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.right_tabs = QTabWidget()
+        outer.addWidget(self.right_tabs, 1)
+        lib_page = QWidget()
+        rl = QVBoxLayout(lib_page)
+        rl.setContentsMargins(4, 6, 4, 4)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["含める", "import名", "パッケージ名（編集可）", "このPCのバージョン", "判定根拠", "使用ファイル"])
         h = self.table.horizontalHeader()
@@ -130,8 +128,12 @@ class AnalysisDialog(QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
         self.table.itemChanged.connect(self._on_item_changed)
-        rl.addWidget(self.table, 3)
+        rl.addWidget(self.table, 1)
+        self.right_tabs.addTab(lib_page, "検出したライブラリ")
 
+        prev_page = QWidget()
+        rl = QVBoxLayout(prev_page)
+        rl.setContentsMargins(4, 6, 4, 4)
         opt_row = QHBoxLayout()
         opt_row.addWidget(QLabel("バージョンの書き方:"))
         self.pin_combo = QComboBox()
@@ -144,29 +146,29 @@ class AnalysisDialog(QDialog):
         opt_row.addStretch(1)
         rl.addLayout(opt_row)
 
-        rl.addWidget(QLabel("requirements.txt のプレビュー"))
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
-        rl.addWidget(self.preview, 2)
+        self.preview.setLineWrapMode(QPlainTextEdit.NoWrap)
+        rl.addWidget(self.preview, 1)
+        self.right_tabs.addTab(prev_page, "requirements.txt のプレビュー")
 
         self.warn_label = QLabel("")
         self.warn_label.setWordWrap(True)
         bg, fg = theme.CAUTION_COLORS
         self.warn_label.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:6px; padding:6px 10px;")
         self.warn_label.setVisible(False)
-        rl.addWidget(self.warn_label)
+        outer.addWidget(self.warn_label)
         splitter.addWidget(right)
-        splitter.setSizes([720, 600])
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
 
         btns = QHBoxLayout()
+        self.btn_row = btns
         btns.addStretch(1)
         self.save_btn = QPushButton("requirements.txt を保存")
         self.save_btn.setObjectName("primary")
         self.save_btn.setEnabled(False)
         self.save_btn.clicked.connect(self._save)
-        close = QPushButton("閉じる")
-        close.clicked.connect(self.reject)
-        btns.addWidget(close)
         btns.addWidget(self.save_btn)
         root.addLayout(btns)
         if self._declared is not None or (self.tool_dir / "requirements.txt").exists():
@@ -176,7 +178,9 @@ class AnalysisDialog(QDialog):
         return self.flow_view if self.tabs.currentIndex() == 0 else self.module_view
 
     # ------------------------------------------------------------------ 解析
-    def _start(self):
+    def start(self):
+        if self._worker is not None:
+            return
         QApplication.setOverrideCursor(Qt.BusyCursor)
         self._worker = AnalyzeWorker(self.tool_dir, self.target_python, self._declared)
         self._worker.finished_ok.connect(self._on_done)
@@ -307,4 +311,33 @@ class AnalysisDialog(QDialog):
         except (FileExistsError, OSError) as e:
             QMessageBox.warning(self, "保存できませんでした", str(e))
             return
-        self.accept()
+        self.save_btn.setEnabled(False)
+        self.save_btn.setText("✔ 保存しました")
+        self.saved.emit(self.saved_path)
+
+
+class AnalysisDialog(QDialog):
+    """一括登録画面から開くダイアログ版。saved_path: 保存した requirements.txt。"""
+
+    def __init__(self, tool_dir: Path, target_python: str, tool_name: str = "",
+                 declared: set[str] | None = None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"ソース解析 — {tool_name or Path(tool_dir).name}")
+        self.resize(1280, 800)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.panel = AnalysisPanel(tool_dir, target_python, declared=declared, parent=self)
+        layout.addWidget(self.panel)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.reject)
+        self.panel.btn_row.insertWidget(1, close)
+        self.panel.saved.connect(lambda _p: self.accept())
+        self.panel.start()
+
+    @property
+    def saved_path(self) -> Path | None:
+        return self.panel.saved_path
+
+    @property
+    def analysis(self):
+        return self.panel.analysis

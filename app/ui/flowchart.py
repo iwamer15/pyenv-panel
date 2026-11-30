@@ -48,11 +48,15 @@ class FlowChartView(QGraphicsView):
     def zoom(self, factor: float):
         self.scale(factor, factor)
 
-    def fit(self):
+    def fit(self, min_scale: float = 0.8):
+        """全体が収まるように縮小する。ただし文字が読めなくなるほどは縮めず、はみ出す分はスクロールで見る。"""
         self.resetTransform()
         rect = self.scene().itemsBoundingRect()
-        if rect.width() > self.viewport().width() or rect.height() > self.viewport().height():
-            self.fitInView(rect, Qt.KeepAspectRatio)
+        vw, vh = max(self.viewport().width(), 1), max(self.viewport().height(), 1)
+        scale = min(vw / max(rect.width(), 1), vh / max(rect.height(), 1), 1.0)
+        scale = max(scale, min_scale)
+        self.scale(scale, scale)
+        self.ensureVisible(QRectF(rect.left(), rect.top(), 1, 1))
 
     # ------------------------------------------------------------------ 部品
     def _box(self, x: float, y: float, text: str, style: str, sub: str = "", w: float = NODE_W, tip: str = "",
